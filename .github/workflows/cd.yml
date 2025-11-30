@@ -1,0 +1,78 @@
+name: CD
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'app/**'
+      - 'infra/terraform/**'
+      - '.github/workflows/**'
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  CONTAINER_REGISTRY: ${{ secrets.CONTAINER_REGISTRY }} # e.g. ghcr.io/<user>/chemira-cloud-medium-demo
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---- Build & Push Docker image ----
+      - name: Log in to container registry
+        if: env.CONTAINER_REGISTRY != ''
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Build and push image
+        if: env.CONTAINER_REGISTRY != ''
+        run: |
+          IMAGE_TAG=${GITHUB_SHA::7}
+          IMAGE_URI="${CONTAINER_REGISTRY}:${IMAGE_TAG}"
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+
+          docker build -t "$IMAGE_URI" ./app
+          docker push "$IMAGE_URI"
+
+      # ---- Configure AWS credentials (OIDC) ----
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ---- Terraform ----
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.8.0
+
+      - name: Terraform Init
+        working-directory: infra/terraform
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: infra/terraform
+        env:
+          TF_VAR_container_image: ${{ env.IMAGE_URI }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_backup_bucket_name: ${{ secrets.BACKUP_BUCKET_NAME }}
+        run: terraform plan
+
+      - name: Terraform Apply
+        if: github.ref == 'refs/heads/main'
+        working-directory: infra/terraform
+        env:
+          TF_VAR_container_image: ${{ env.IMAGE_URI }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_backup_bucket_name: ${{ secrets.BACKUP_BUCKET_NAME }}
+        run: terraform apply -auto-approve
